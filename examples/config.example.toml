@@ -1,0 +1,11 @@
+# Mac only. Copy to ~/.config/rex-hardware/config.toml after review.
+[device.esp32]
+host = "devbox"                     # exact Rex host label
+host_id = "replace-with-host_id"    # rex -S devbox whoami --json
+ssh = "devbox"                      # OpenSSH alias for the same Linux account
+vid = 0x10c4                        # example USB-to-UART bridge; use discover
+pid = 0xea60
+serial = "replace-with-USB-serial"
+# location = "0-1"                   # optional additional match, never a fallback
+# reset = "esp-uart-en"              # ONLY known ESP UART wiring: active-low RTS -> EN
+# auto_client = "my-mac"             # optional: rex -S devbox client ls --json

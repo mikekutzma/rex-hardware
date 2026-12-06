@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rex-hardware"
+version = "0.1.0"
+description = "Session-scoped serial hardware for Rex"
+readme = "README.md"
+keywords = ["rex", "serial", "embedded", "rfc2217"]
+classifiers = [
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+]
+
+requires-python = ">=3.11"
+dependencies = ["pyserial==3.5"]
+
+[project.urls]
+Repository = "https://github.com/mikekutzma/rex-hardware"
+Issues = "https://github.com/mikekutzma/rex-hardware/issues"
+
+[project.optional-dependencies]
+esp = ["esptool==5.1.0"]
+
+[project.scripts]
+rex-hardware = "rex_hardware.cli:main"
+
+[tool.hatch.build.targets.sdist]
+include = ["/rex_hardware", "/lua", "/examples", "/docs", "/tests", "/README.md", "/justfile", "/uv.lock", "/pyproject.toml"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["rex_hardware"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
