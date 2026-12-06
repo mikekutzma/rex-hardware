@@ -1,4 +1,5 @@
 # rex-hardware
+*Documentation is AI Slop, continue at your own risk*
 
 Share an allowlisted Mac serial device with a Linux Rex account. Firmware builds, esptool, monitor panes and logs stay on Linux. No root, TCP listeners, shared filesystem, custom Rex build or per-board daemon install. **A share grants the Linux account access to the hardware**, not just one terminal.
 
