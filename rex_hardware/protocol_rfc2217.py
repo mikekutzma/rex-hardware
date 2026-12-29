@@ -47,4 +47,19 @@ engine.socket = SimpleNamespace(
     timeout=socket.timeout,
     error=socket.error,
 )
-Serial = engine.Serial
+
+
+class Serial(engine.Serial):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.is_open:
+            # serial_for_url constructs a closed port. Start idle, even for --before no-reset.
+            self.dtr = self.rts = False
+
+    @engine.Serial.timeout.setter
+    def timeout(self, seconds):
+        # RFC2217 reads time out on the local queue. Renegotiating all port settings
+        # twice per ROM command can leave the chip's USB watchdog running too long.
+        if seconds is not None and seconds < 0:
+            raise ValueError("Not a valid timeout")
+        self._timeout = seconds

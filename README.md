@@ -13,7 +13,7 @@ You need Rex on the Mac and Linux host, Python 3.11+, `uv`, Git, and working non
 uv tool install 'rex-hardware @ git+https://github.com/mikekutzma/rex-hardware.git@v0.1.0'
 ```
 
-**Linux:** install the same version. The `esp` extra enables the esptool wrapper for UART bridges; omit `[esp]` for monitoring only.
+**Linux:** the `esp` extra enables the esptool wrapper; omit `[esp]` for monitoring only. The `v0.1.0` release supports UART bridges only. For native USB Serial/JTAG use the [source checkout instructions](#native-usb-serialjtag-experimental) below.
 
 ```sh
 uv tool install 'rex-hardware[esp] @ git+https://github.com/mikekutzma/rex-hardware.git@v0.1.0'
@@ -56,7 +56,7 @@ rex-hardware list                       # JSON, shared aliases only
 rex-hardware status esp32               # available, busy, absent, or error
 rex-hardware monitor esp32 --baud 115200 --log run-001.jsonl --follow
 rex-hardware wait esp32 --send '?' --pattern 'matrix-demo: GPIO4 frame sent' --timeout 10
-rex-hardware esptool esp32 flash-id      # UART bridges ONLY; may reset the chip
+rex-hardware esptool esp32 flash-id      # may reset the chip; does not write flash
 rex-hardware disconnect esp32
 ```
 
@@ -73,6 +73,21 @@ with serial.serial_for_url('rfc2217://esp32:0', baudrate=115200, timeout=1) as p
     print(port.read(128))
 ```
 
+### Native USB Serial/JTAG (experimental)
+
+For Espressif `303a:1001` devices, the Linux wrapper reads the USB IDs from the Mac share and selects esptool's `usb-reset` sequence. No new Mac permissions, port forwarding, or `reset` setting are needed. This is specific to `rex-hardware esptool` and the serial interface, **not** USB-OTG or JTAG debugging. Espressif does not support native USB over stock remote URLs. The wrapper has been tested with a simulated ESP32-S3 ROM, not yet a physical flash over SSH.
+
+From a Linux checkout containing this change, with `esp32` already shared:
+
+```sh
+uv tool install --force '.[esp]'
+rex-hardware esptool esp32 --no-stub flash-id
+```
+
+This probe may reset the board. If it succeeds, use your project's actual flash arguments. For example, from an ESP-IDF build directory with a generated `flash_args` file, `rex-hardware esptool esp32 --no-stub write-flash @flash_args` **erases and writes flash**. Do not supply another `--port`.
+
+If automatic reset fails, put the board in download mode manually and try `rex-hardware esptool esp32 --before no-reset --no-stub flash-id`. Explicit no-reset modes are preserved. If the device disappears mid-write, check its identity and state before deciding whether to start another write.
+
 ## Optional automatic sharing
 
 Set `auto_client` to the exact Mac app client label shown by `rex -S LABEL client ls --json`. Run `rex-hardware watch esp32` once in a **local** Rex pane (or your own user service). It polls attachments and USB identity, starts the same session-scoped share on a match, and tears it down on loss of attachment. A label is a convenience filter on an already trusted host, **not** proof of a client's identity. No label, duplicate matching labels or no attached sessions means no automatic share. Among multiple sessions it keeps its current owner while attached, otherwise chooses by full ID. Two windows do not get two serial readers.
@@ -81,7 +96,7 @@ An explicit disconnect suppresses re-sharing while the owning session remains at
 
 ## Verification and removal
 
-- `just test`: simulated USB inventory, RFC2217 byte/control round trips, exclusivity, disappearance/re-enumeration, real esptool ROM register read against a fake board, monitor/tool handoff, structured wait/logging and watcher selection. No hardware required.
+- `just test`: simulated USB inventory, RFC2217 byte/control round trips, exclusivity, disappearance/re-enumeration, real esptool register read and simulated ESP32-S3 USB reset/write/verify, monitor/tool handoff, structured wait/logging and watcher selection. No hardware required.
 - `just check-rex`: load the example and check action registration against the installed Rex (adjust its checkout path if necessary). Does not reload anything.
 - `uv build --no-sources`: build a wheel and source distribution. The wheel includes the Lua module; installation never edits Rex config automatically.
 - **Opt-in physical smoke test:** `uv run python tests/live_console.py --host REX_LABEL --ssh SSH_DEST --device /dev/cu.usbmodem101`. Only for an ESP32-S3 matrix demo firmware whose console answers `?` with `matrix-demo: GPIO4 frame sent`. Creates and destroys its own remote Rex session; a Linux Rex pane negotiates baud, checks exclusion, sends `?`, and checks the board's reply. No flash, bootloader sequence, source copy, or permanent config edit. Opening the device is not electrically passive.

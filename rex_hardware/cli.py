@@ -31,12 +31,16 @@ def opened(name, baud):
     return port
 
 
+def usb_serial_jtag(status):
+    return (status["vid"], status["pid"]) == (0x303A, 0x1001)
+
+
 def authorize_reset(name):
     sock, state = request(name, b"S")
     sock.close()
     if state["state"] != "available":
         raise OSError(state["state"])
-    if state.get("reset") != "esp-uart-en" or (state["vid"], state["pid"]) == (0x303A, 0x1001):
+    if state.get("reset") != "esp-uart-en" or usb_serial_jtag(state):
         raise ValueError("reset requires an explicitly configured ESP UART EN/RTS wiring profile")
 
 
@@ -189,6 +193,23 @@ def rex_config(remote_cli):
     return f"dofile({module}).setup {{\n  local_cli = {local},\n  remote_cli = {remote},\n}}"
 
 
+def usb_reset_args(args):
+    # esptool can't look up the USB PID of a URL. Only replace its automatic choice.
+    defaults = ("default-reset", "default_reset")
+    for i in reversed(range(len(args))):
+        option, equals, mode = args[i].partition("=")
+        if option != "--before":
+            continue
+        if equals and mode in defaults:
+            return [*args[:i], "--before=usb-reset", *args[i + 1 :]]
+        if not equals and i + 1 < len(args) and args[i + 1] in defaults:
+            return [*args[: i + 1], "usb-reset", *args[i + 2 :]]
+        return args
+    if os.environ.get("ESPTOOL_BEFORE", "default-reset") in defaults:
+        return ["--before", "usb-reset", *args]
+    return args
+
+
 def command(a):
     if a.command == "rex-config":
         print(rex_config(a.remote_cli))
@@ -264,11 +285,9 @@ def command(a):
         sock.close()
         if status.get("state") not in ("available", "busy"):
             raise OSError(status["state"])
-        if (status["vid"], status["pid"]) == (0x303A, 0x1001):
-            raise ValueError(
-                "native USB Serial/JTAG flashing over RFC2217 is not supported by esptool"
-            )
-        args = a.args[1:] if a.args[:1] == ["--"] else a.args
+        args = esptool.expand_file_arguments(a.args[1:] if a.args[:1] == ["--"] else a.args)
+        if any(x.startswith("@") for x in args):
+            raise ValueError("nested esptool argument files are not supported")
         if any(x == "--port" or x.startswith(("--port=", "-p")) for x in args):
             raise ValueError("the alias selects the port; do not pass a second port to esptool")
         with marker(a.alias, "tool", exclusive=True):
@@ -279,11 +298,19 @@ def command(a):
                 sock.close()
             if status["state"] != "available":
                 raise OSError(f"{a.alias}: {status['state']}; active lease was not revoked")
+            if usb_serial_jtag(status):
+                args = usb_reset_args(args)
+            # A disconnected port ends the lease. Never restart a write on a new one.
+            attempts = esptool.ESPLoader.WRITE_FLASH_ATTEMPTS
+            esptool.ESPLoader.WRITE_FLASH_ATTEMPTS = 1
             serial.protocol_handler_packages.insert(0, "rex_hardware")
             try:
                 esptool.main(["--port", url(a.alias), *args])
+            except esptool.FatalError as e:
+                raise OSError(str(e)) from e
             finally:
                 serial.protocol_handler_packages.remove("rex_hardware")
+                esptool.ESPLoader.WRITE_FLASH_ATTEMPTS = attempts
 
 
 def main():

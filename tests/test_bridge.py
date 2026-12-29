@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -58,11 +59,61 @@ class FakePort:
     reset_output_buffer = reset_input_buffer
 
 
+class S3Rom(FakePort):
+    """Minimal ESP32-S3 ROM for an uncompressed, no-stub write and verify."""
+
+    def __init__(self):
+        super().__init__()
+        self.write = self.receive
+        self.pending = b""
+        self.controls = [(False, False)]
+        self.flash = bytearray()
+        self.verified = False
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in ("dtr", "rts") and self.controls[-1] != (self.dtr, self.rts):
+            self.controls.append((self.dtr, self.rts))
+
+    def receive(self, data):
+        self.pending += data
+        while self.pending.count(b"\xc0") >= 2:
+            _, packet, self.pending = self.pending.split(b"\xc0", 2)
+            self.respond(packet.replace(b"\xdb\xdc", b"\xc0").replace(b"\xdb\xdd", b"\xdb"))
+        return len(data)
+
+    def respond(self, packet):
+        op, body = packet[1], packet[8:]
+        value, result = 0, b""
+        if op == 0x08:  # SYNC
+            value = 1
+            self.boot_controls = self.controls.copy()
+        elif op == 0x14:  # GET_SECURITY_INFO: chip ID 9
+            result = struct.pack("<12xII", 9, 0)
+        elif op == 0x0A:  # READ_REG: USB Serial/JTAG console, 4 MiB SPI flash
+            address = struct.unpack("<I", body)[0]
+            value = {0x3FCEF14C: 4, 0x60002058: 0x1640EF}.get(address, 0)
+        elif op == 0x02:  # FLASH_BEGIN
+            self.offset = struct.unpack_from("<I", body, 12)[0]
+        elif op == 0x03:  # FLASH_DATA
+            self.flash.extend(body[16:])
+        elif op == 0x13:  # SPI_FLASH_MD5
+            offset, size = struct.unpack_from("<II", body)
+            self.verified = offset == self.offset
+            result = hashlib.md5(self.flash[:size]).hexdigest().encode()
+        result += bytes(4)
+        response = struct.pack("<BBHI", 1, op, len(result), value) + result
+        escaped = response.replace(b"\xdb", b"\xdb\xdd").replace(b"\xc0", b"\xdb\xdc")
+        self.firmware.sendall((b"\xc0" + escaped + b"\xc0") * (8 if op == 0x08 else 1))
+
+
 class Hardware(unittest.TestCase):
     def setUp(self):
         stack = self.enterContext(contextlib.ExitStack())
         root = stack.enter_context(tempfile.TemporaryDirectory(dir="/tmp"))
-        stack.enter_context(patch.dict(os.environ, XDG_RUNTIME_DIR=root))
+        stack.enter_context(
+            patch.dict(os.environ, XDG_RUNTIME_DIR=root, ESPTOOL_BEFORE="default-reset")
+        )
         self.inventory = [DEVICE.copy()]
         self.ports = []
 
@@ -101,7 +152,11 @@ class Hardware(unittest.TestCase):
             self.assertFalse(target.dtr or target.rts)
             payload = bytes(range(256)) * 4
             target.firmware.sendall(payload)
-            port.timeout = 3
+            with patch.object(port, "_reconfigure_port") as configure:
+                port.timeout = 3
+                with self.assertRaises(ValueError):
+                    port.timeout = -1
+                configure.assert_not_called()
             self.assertEqual(port.read(len(payload)), payload)
             port.write(payload)
             buf = b""
@@ -241,6 +296,77 @@ class Hardware(unittest.TestCase):
         self.assertEqual(sessions([app], "test"), ["a", "b"])
         self.assertEqual(sessions([app, app], "test"), [])
         self.assertEqual(sessions([dict(app, connection_state="lost")], "test"), [])
+
+    def test_native_usb_write_flash(self):
+        self.bridge.resolve = lambda: dict(DEVICE, vid=0x303A, pid=0x1001)
+        board = S3Rom()
+        self.bridge.opener = lambda d: board
+        image = Path(os.environ["XDG_RUNTIME_DIR"]) / "firmware.bin"
+        image.write_bytes(bytes(range(256)) * 8)
+        args = ["--connect-attempts", "1", "--no-stub", "write-flash", "0x10000", str(image)]
+        with (
+            patch("sys.argv", ["rex-hardware", "esptool", "demo", *args]),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+        ):
+            self.assertEqual(main(), 0, errors.getvalue())
+        self.assertEqual(
+            board.boot_controls,
+            [(False, False), (True, False), (True, True), (False, True), (False, False)],
+        )
+        self.assertEqual(board.offset, 0x10000)
+        self.assertEqual(board.flash, image.read_bytes())
+        self.assertTrue(board.verified)
+        self.assertEqual(self.status(), "available")
+
+    def test_native_usb_manual_boot_and_argument_file(self):
+        self.bridge.resolve = lambda: dict(DEVICE, vid=0x303A, pid=0x1001)
+        board = S3Rom()
+        self.bridge.opener = lambda d: board
+        args = Path(os.environ["XDG_RUNTIME_DIR"]) / "args"
+        with (
+            patch("sys.argv", ["rex-hardware", "esptool", "demo", f"@{args}"]),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()) as errors,
+        ):
+            args.write_text("--port /dev/other flash-id")
+            self.assertEqual(main(), 1)
+            self.assertIn("second port", errors.getvalue())
+            args.write_text("--before no-reset --after no-reset --no-stub flash-id")
+            self.assertEqual(main(), 0, errors.getvalue())
+        self.assertEqual(board.controls, [(False, False)])
+
+    def test_esptool_reset_selection_and_cleanup(self):
+        import esptool
+
+        original = esptool.ESPLoader.WRITE_FLASH_ATTEMPTS
+        handlers = serial.protocol_handler_packages.copy()
+
+        def fail(argv):
+            self.assertEqual(esptool.ESPLoader.WRITE_FLASH_ATTEMPTS, 1)
+            raise esptool.FatalError("lost device")
+
+        for vid, args, expected in (
+            (0x10C4, [], []),
+            (0x303A, [], ["--before", "usb-reset"]),
+            (0x303A, ["--before", "default_reset"], ["--before", "usb-reset"]),
+            (0x303A, ["--before=default-reset"], ["--before=usb-reset"]),
+            (0x303A, ["--before", "no-reset"], ["--before", "no-reset"]),
+            (0x303A, ["--before=no-reset-no-sync"], ["--before=no-reset-no-sync"]),
+        ):
+            self.bridge.resolve = lambda vid=vid: dict(DEVICE, vid=vid, pid=0x1001)
+
+            with (
+                self.subTest(vid=vid, args=args),
+                patch("sys.argv", ["rex-hardware", "esptool", "demo", *args, "flash-id"]),
+                patch("esptool.main", side_effect=fail) as run,
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(main(), 1)
+                run.assert_called_once_with(["--port", url("demo"), *expected, "flash-id"])
+                self.assertIn("lost device", errors.getvalue())
+                self.assertEqual(serial.protocol_handler_packages, handlers)
+                self.assertEqual(esptool.ESPLoader.WRITE_FLASH_ATTEMPTS, original)
 
     def test_real_esptool_read_reg_over_simulated_rom(self):
         from esptool.loader import ESPLoader

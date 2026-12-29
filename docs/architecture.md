@@ -35,21 +35,27 @@ pySerial 3.5's RFC2217 client hardcodes TCP connection creation and TCP_NODELAY;
 
 One data owner per physical device. No stream tees, forced steals, reset-on-discovery or retrying flashes. A remote cooperative tool holds an exclusive intent lock; a monitor yields its data lease, marks a log gap, discards input and reopens after release. Wait/other agents that do not cooperate make the tool fail busy. Kernel locks release on process death. A raw unplug or SSH interruption invalidates the open stream; stale data is never presented as continuous history. `--follow` is for monitors, not firmware tools. Runtime markers aren't a historical logging service; persistent logs belong to explicit runs.
 
+## ADR 4 — Select USB Serial/JTAG reset on Linux
+
+Stock remote URLs hide the USB PID from esptool. The Mac already validates the allowlisted identity and returns VID/PID in `S`. For `303a:1001` only, the wrapper maps automatic reset to esptool 5.1.0's `--before usb-reset`; explicit no-reset modes still work. The pinned loader checks the chip's console register after sync on ESP32-S3. The adapter starts with DTR/RTS idle and applies read deadlines to pySerial's local queue instead of renegotiating line settings twice per ROM command. The UART-only `reset` and `wait --reset` guards remain separate.
+
+The wrapper disables esptool's whole-image retry on serial loss (`WRITE_FLASH_ATTEMPTS`); connection attempts and protocol-level block retries are distinct. No firmware files, commands or paths are dispatched to a Mac subprocess. USB control changes still traverse SSH one at a time, so latency or re-enumeration can interrupt bootloader entry. This is experimental, not upstream support for native USB over RFC2217.
+
 ## Tool compatibility and evidence
 
 | Client / board | Evidence and boundary |
 |---|---|
 | pySerial | Actual RFC2217 client and server exercised with all byte values including IAC, non-default rates, DTR/RTS transitions, exclusion, disconnect and re-enumeration, against a simulated UART. |
-| esptool 5.1.0 | Real `ESPLoader.read_reg` issued a SLIP ROM request and decoded a simulated response through the adapter. CLI wrapper for conventional UART bridges. No physical ROM sync, erase, flash write or bootloader-reset timing claimed. RTT-sensitive boards may need local reset profiles. |
-| Connected ESP32-S3 | In a disposable remote Rex terminal split a Linux process negotiated 115200, was denied a competing lease, sent the matrix demo's documented `?`, and received `matrix-demo: GPIO4 frame sent`. Closing that session stopped the Mac share; remote listener disappeared. Native USB Serial/JTAG does **not** validate a UART baud clock, external DTR/RTS wiring, or RFC2217 flashing. Espressif explicitly excludes native USB Serial/JTAG and OTG from remote esptool support. The wrapper rejects the detected `303a:1001` for flashing. |
+| esptool 5.1.0 | Real `ESPLoader.read_reg` against a simulated UART and real CLI `--no-stub write-flash` against a simulated ESP32-S3 ROM over RFC2217. Tests check USB reset transitions, SYNC, binary payload, flash address, MD5 verification and manual boot. No physical ROM sync, erase, flash write or bootloader-reset timing claimed. |
+| Connected ESP32-S3 | In a disposable remote Rex terminal split a Linux process negotiated 115200, was denied a competing lease, sent the matrix demo's documented `?`, and received `matrix-demo: GPIO4 frame sent`. Closing that session stopped the Mac share; remote listener disappeared. This console test does **not** validate a UART baud clock, external DTR/RTS wiring, or RFC2217 flashing. |
 | ESP-IDF / PlatformIO | A build remains ordinary remote work. Use a separate wrapper upload step with the correct build-produced addresses/artifacts. Not tested as drop-in `idf.py -p` or `upload_port` URLs; subprocesses don't inherit Python handler registration. |
 | Arduino CLI, espflash, picocom, screen | Conventional filesystem device/board discovery is not implemented on Linux; these are **not** verified uploaders/monitors here. Use the provided monitor; do not substitute a raw PTY for hardware controls. |
 
-A separate hardware test built an Xtensa matrix demo on Linux, transferred the SHA-256-checked ELF to the Mac, flashed with local `espflash`, and verified the firmware reply from a Linux Rex pane. That one-shot handoff is **not** a packaged native-USB flashing feature or a reason to silently change reset strategy. No native USB, JTAG/SWD, DFU, USB/IP or power-control implementation is implied.
+A separate hardware test built an Xtensa matrix demo on Linux, transferred the SHA-256-checked ELF to the Mac, flashed with local `espflash`, and verified the firmware reply from a Linux Rex pane. That one-shot handoff did not test the Linux esptool wrapper. USB-OTG, JTAG/SWD, DFU, USB/IP and power control remain out of scope.
 
 ## Next acceptance tests / upstream requests
 
-1. With an actual USB-to-UART bridge, observe line transitions with external instrumentation, verify bootloader entry and run a user-authorized flash/verify cycle. Validate board-specific reset timing locally if needed.
+1. On a shared `303a:1001` ESP32-S3, test `esptool ALIAS --no-stub flash-id` over SSH, then a user-authorized flash/verify cycle and boot check. Separately verify physical UART bridge line transitions and board-specific reset timing.
 2. Exercise sleep/wake, abrupt SIGKILL, active transfer loss, two Macs with the same alias, and rapid multi-window changes. Current unit and board smoke tests are not a soak test. The Linux reservation owns its local `rex wait` process and is tied to SSH stdin, not a PID file. Either a Rex session end or EOF unwinds the reservation. Recovery requires the SSH server to observe the dead connection; keepalive/host policy can delay release.
 3. A supported **private streamlocal reverse forward** in the installed Rex with owner/session cleanup would replace the SSH master/reservation. An opt-in client attach/detach hook with a stable authenticated client ID and a cancellable client-local process scope would remove the polling watcher. A status-provider slot could replace status panes.
 
